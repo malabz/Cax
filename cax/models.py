@@ -1,14 +1,15 @@
 """Core data models for the Cactus-RaMAx workflow."""
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .resources import ResourceBudget
-
 
 StepKind = Literal[
     "preprocess",
@@ -57,7 +58,7 @@ class Step(BaseModel):
             return self.label
         if self.kind in {"blast", "align", "ramax"} and self.root:
             return f"{self.kind}-{self.root}"
-        return self.raw.split()[0] if self.raw else "step"
+        return Path(shlex.split(self.raw)[0]).name if self.raw else "step"
 
 
 class Round(BaseModel):
@@ -86,6 +87,7 @@ class Round(BaseModel):
             raise ValueError("blast_step and align_step required when not replacing with RaMAx")
         return self
 
+
 class Plan(BaseModel):
     """Full execution plan assembled from the parsed cactus-prepare script."""
 
@@ -95,6 +97,8 @@ class Plan(BaseModel):
     hal_merges: list[Step] = Field(default_factory=list)
     out_seq_file: str
     out_dir: Optional[str] = None
+    out_hal: str | None = None
+    jobstore: str | None = None
     dry_run: bool = False
     global_ramax_opts: list[str] = Field(default_factory=list)
 

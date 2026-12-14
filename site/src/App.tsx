@@ -101,7 +101,7 @@ function Navbar() {
       <div className="container">
         <a href="#top" className="nav-brand">
           <span className="nav-brand-name">CAX</span>
-          <span className="nav-version">v0.6</span>
+          <span className="nav-version">v0.8</span>
         </a>
         <div className="nav-links">
           {sections.map((s) => (
@@ -121,7 +121,7 @@ function Navbar() {
 
 /* ━━━━━━━━━━━━━ HERO ━━━━━━━━━━━━━ */
 const heroCli = `# 解析 Cactus 规划拓扑
-$ cax --from-file prepare_output.txt
+$ cax ui --from-file prepare_output.txt
 
 # 一条命令自动缓存、筛选并执行
 $ cax auto --seqfile examples/evolverPrimates.txt --mash-threshold 0.04
@@ -538,7 +538,7 @@ const installCode = `# 推荐在干净 Conda 环境中安装
 conda create -n cax python=3.10 -y
 conda activate cax
 
-# 一键安装推荐 Cactus 版本
+# 安装 Cactus v4.0.0，自动检测 x86-64-v3
 bash cactus-install.sh
 
 # 安装 RaMAx、Mash 与 CAX
@@ -560,7 +560,7 @@ function QuickStart() {
         <div className="section-header" style={{ textAlign: "center" }}>
           <span className="section-label">Getting Started</span>
           <h2>快速开始</h2>
-          <p style={{ margin: "0 auto" }}>几条命令即可完成从安装到输出的完整流程。</p>
+          <p style={{ margin: "0 auto" }}>推荐使用 Cactus v4.0.0，同时兼容 v3.x 的新旧两种计划格式。</p>
         </div>
         <div className="quickstart-grid">
           <div className="quickstart-card">

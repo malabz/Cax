@@ -19,6 +19,17 @@ from typing import Mapping, Optional
 import psutil
 
 
+TOIL_COMMANDS = frozenset({
+    "cactus",
+    "cactus-preprocess",
+    "cactus-blast",
+    "cactus-align",
+    "cactus-hal2fasta",
+    "cactus-halAppendSubtree",
+    "cactus-halAppendSubtrees",
+    "cactus-validate",
+})
+
 _MEMORY_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b?|b)?\s*$", re.IGNORECASE)
 _BINARY_UNITS = {
     "": 1,

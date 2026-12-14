@@ -4,11 +4,12 @@
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
-import gzip
 import shlex
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -17,7 +18,6 @@ from rich.table import Table
 
 from . import planner
 from .models import Plan
-
 
 STATUS_PENDING = "Pending"
 STATUS_COMPLETED = "Completed"
@@ -36,6 +36,7 @@ class ResumePreview:
     missing_outputs: list[str]
     total: int
     state_path: Path
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -50,7 +51,7 @@ def command_canonical_preview(command: planner.PlannedCommand) -> str:
     """返回用于断点续跑匹配的“规范化命令”字符串。
 
     目标：允许用户调整线程数或仅修改后续步骤时，已完成步骤仍能被匹配并跳过。
-    - cactus*: 忽略 `--maxCores` 和 `--maxMemory`（资源覆盖由 RunSettings 注入）
+    - cactus*: 忽略运行时 CPU 和内存限额
     - ramax: 忽略 `--threads`
     """
 
@@ -73,13 +74,35 @@ def index_state_commands(entries: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(entry, dict):
             continue
         stable = entry.get("stable_key")
-        if not stable:
+        # Recompute pre-upgrade keys that still contain thread budgets.
+        if not stable or entry.get("preview"):
             display = str(entry.get("display_name") or "")
-            preview = str(entry.get("preview") or "")
-            canonical = str(entry.get("canonical_preview") or _canonical_shell_preview_from_shell(preview))
+            preview = str(entry.get("preview") or entry.get("canonical_preview") or "")
+            canonical = _canonical_shell_preview_from_shell(preview)
             stable = _stable_key(display, canonical)
         indexed[stable] = entry
     return indexed
+
+
+def cactus_commit_warning(
+    saved: str | None,
+    current: str | None,
+    *,
+    has_completed: bool = False,
+) -> str | None:
+    """Return a resume warning when Cactus commit metadata changed or is missing."""
+
+    if saved and current and saved != current:
+        return (
+            f"Cactus 版本/commit 已变化（{saved} → {current}），"
+            "不建议混用旧 Toil jobstore，建议清理重跑。"
+        )
+    if not saved and current and has_completed:
+        return (
+            f"旧的 run_state.json 缺少 Cactus commit 记录（当前为 {current}），"
+            "无法核实是否跨版本；若已升级 Cactus，建议清理重跑。"
+        )
+    return None
 
 
 def preview_resume(
@@ -105,24 +128,29 @@ def preview_resume(
         return None
 
     current_sig = plan_signature(commands, base, thread_count, memory_limit_bytes)
-    plan_matches = data.get("plan_signature") == current_sig
     entries = index_state_commands(data.get("commands", {}))
+    has_completed = any(entry.get("status") == "success" for entry in entries.values())
+    warning = cactus_commit_warning(
+        data.get("cactus_commit"),
+        plan.header.cactus_commit,
+        has_completed=has_completed,
+    )
+    plan_matches = data.get("plan_signature") == current_sig and not warning
 
-    skipped_indices = _prefix_skipped_indices(commands, entries, base)
+    skipped_indices = prefix_skipped_indices(commands, entries, base)
     completed: list[str] = []
     failed: list[str] = []
     missing_outputs: list[str] = []
 
     for idx, cmd in enumerate(commands):
         entry = entries.get(command_stable_key(cmd))
-        outputs_ok = outputs_exist(cmd, base)
         if idx in skipped_indices:
             completed.append(cmd.display_name)
             continue
         if not entry:
             continue
         status = entry.get("status")
-        if status == "success" and not outputs_ok:
+        if status == "success" and not outputs_exist(cmd, base):
             missing_outputs.append(cmd.display_name)
         elif status == "failed":
             failed.append(cmd.display_name)
@@ -138,6 +166,7 @@ def preview_resume(
         missing_outputs=missing_outputs,
         total=len(commands),
         state_path=state_path,
+        warnings=[warning] if warning else [],
     )
 
 
@@ -161,18 +190,18 @@ def command_rows(
     state_path = log_root / "run_state.json"
     data = load_run_state_file(state_path)
     entries = index_state_commands(data.get("commands", {}) if data else {})
-    skipped_indices = _prefix_skipped_indices(commands, entries, base)
+    skipped_indices = prefix_skipped_indices(commands, entries, base)
 
     rows: list[CommandRow] = []
     for idx, cmd in enumerate(commands):
         entry = entries.get(command_stable_key(cmd))
-        outputs_ok = outputs_exist(cmd, base)
+        outputs_ok = idx in skipped_indices or outputs_exist(cmd, base)
         status = STATUS_PENDING
         note = ""
 
         if idx in skipped_indices:
             status = STATUS_COMPLETED
-            note = "Will be skipped (succeeded and outputs exist)"
+            note = "Will be skipped (succeeded and required outputs exist)"
         elif entry:
             s = entry.get("status")
             status = STATUS_RERUN
@@ -205,7 +234,7 @@ def render_summary(preview: ResumePreview, sample_limit: int = 3) -> tuple[Table
     table.add_row("Needs rerun (outputs)", str(len(preview.missing_outputs)), _sample_items(preview.missing_outputs, sample_limit))
     table.add_row("Failed last run", str(len(preview.failed)), _sample_items(preview.failed, sample_limit))
 
-    panel = Panel(f"State file: {preview.state_path}", border_style="yellow")
+    panel = Panel("\n".join([f"State file: {preview.state_path}", *preview.warnings]), border_style="yellow")
     return table, panel
 
 
@@ -237,7 +266,11 @@ def outputs_exist(command: planner.PlannedCommand, base_dir: Path) -> bool:
     if step is None or not step.out_files:
         return True
     resolved: list[Path] = []
-    for out_file in step.out_files:
+    outputs = step.out_files
+    if step.kind == "halmerge" and Path(command.command[0]).name == "cactus-halAppendSubtrees":
+        # Previous batch inputs are intentionally removed by cactus-prepare.
+        outputs = outputs[-1:]
+    for out_file in outputs:
         path = Path(out_file).expanduser()
         if not path.is_absolute():
             path = (base_dir / path).resolve()
@@ -245,7 +278,7 @@ def outputs_exist(command: planner.PlannedCommand, base_dir: Path) -> bool:
         if not path.exists():
             return False
     if step.kind == "blast":
-        paf_paths = [p for p in resolved if p.name.endswith(".paf")]
+        paf_paths = [p for p in resolved if p.name.endswith((".paf", ".paf.gz"))]
         if paf_paths and not _blast_paf_matches_seqfile(command, base_dir, paf_paths):
             return False
     return True
@@ -256,9 +289,10 @@ def load_run_state_file(path: Path) -> dict[str, Any]:
         return {}
     try:
         text = path.read_text(encoding="utf-8")
-        return json.loads(text)
+        data = json.loads(text)
     except (OSError, json.JSONDecodeError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 def plan_signature(
     commands: list[planner.PlannedCommand],
@@ -322,8 +356,8 @@ def _canonical_shell_preview(tokens: list[str]) -> str:
     name = Path(tokens[0]).name.lower()
     canonical_tokens = list(tokens)
     if name.startswith("cactus"):
-        canonical_tokens = _strip_flag(canonical_tokens, "--maxCores")
-        canonical_tokens = _strip_flag(canonical_tokens, "--maxMemory")
+        for flag in ("--maxCores", "--consCores", "--lastzCores", "--maxMemory", "--defaultMemory"):
+            canonical_tokens = _strip_flag(canonical_tokens, flag)
         # Toil 的 `--restart` 属于“运行方式”而非产物语义，不应影响续跑匹配。
         canonical_tokens = _strip_switch(canonical_tokens, "--restart")
     if name == "ramax":
@@ -363,7 +397,7 @@ def _sample_items(items: list[str], limit: int) -> str:
     return ", ".join(head) + suffix
 
 
-def _prefix_skipped_indices(
+def prefix_skipped_indices(
     commands: list[planner.PlannedCommand],
     entries: dict[str, dict[str, Any]],
     base_dir: Path,
@@ -374,14 +408,39 @@ def _prefix_skipped_indices(
     其后的步骤也必须重新执行，避免出现“上游变更但下游仍被跳过”的不一致。
     """
 
-    skipped: set[int] = set()
+    cleanup = {
+        _to_path(cmd.command[2], base_dir)
+        for cmd in commands
+        if len(cmd.command) == 3 and Path(cmd.command[0]).name == "rm"
+        and cmd.command[1] == "-f" and ".hal.append." in cmd.command[2]
+    }
+    missing_batches: dict[int, Path] = {}
+    end = 0
     for idx, cmd in enumerate(commands):
         entry = entries.get(command_stable_key(cmd))
-        if entry and entry.get("status") == "success" and outputs_exist(cmd, base_dir):
-            skipped.add(idx)
-            continue
-        break
-    return skipped
+        if not entry or entry.get("status") != "success":
+            break
+        if not outputs_exist(cmd, base_dir):
+            if not cmd.step or cmd.step.kind != "halmerge" or not cmd.step.out_files:
+                break
+            output = _to_path(cmd.step.out_files[-1], base_dir)
+            if output not in cleanup:
+                break
+            missing_batches[idx] = output
+        end = idx + 1
+
+    # A deleted intermediate is safe to skip only if its consumer remains
+    # in the successful prefix. Otherwise rewind to the required producer.
+    if missing_batches:
+        consumed: set[Path] = set()
+        for idx in reversed(range(end)):
+            cmd = commands[idx]
+            if idx in missing_batches and missing_batches[idx] not in consumed:
+                end = idx
+                consumed.clear()
+            elif cmd.step and cmd.step.kind == "halmerge":
+                consumed.update(_to_path(t, base_dir) for t in cmd.command if ".hal.append." in t)
+    return set(range(end))
 
 
 def _blast_paf_matches_seqfile(
@@ -409,6 +468,8 @@ def _blast_paf_matches_seqfile(
 
     for paf_path in paf_paths:
         needed = _collect_needed_contigs_from_paf(paf_path, sample_limit=200)
+        if needed is None:
+            return False
         if not needed:
             continue
         for event, contigs in needed.items():
@@ -444,16 +505,17 @@ def _parse_seqfile_mapping(seqfile_path: Path, base_dir: Path) -> dict[str, Path
                 if len(parts) < 2:
                     continue
                 name, path_like = parts[0], parts[1]
-                mapping[name] = _to_path(path_like, base_dir)
+                mapping[name.removeprefix("*")] = _to_path(path_like, base_dir)
     except OSError:
         return {}
     return mapping
 
 
-def _collect_needed_contigs_from_paf(paf_path: Path, *, sample_limit: int) -> dict[str, set[str]]:
+def _collect_needed_contigs_from_paf(paf_path: Path, *, sample_limit: int) -> dict[str, set[str]] | None:
     needed: dict[str, set[str]] = {}
     try:
-        with paf_path.open("r", encoding="utf-8", errors="replace") as handle:
+        opener = gzip.open if paf_path.name.endswith(".gz") else open
+        with opener(paf_path, "rt", encoding="utf-8", errors="replace") as handle:
             seen = 0
             for line in handle:
                 stripped = line.strip()
@@ -470,8 +532,8 @@ def _collect_needed_contigs_from_paf(paf_path: Path, *, sample_limit: int) -> di
                 seen += 1
                 if seen >= sample_limit:
                     break
-    except OSError:
-        return {}
+    except (OSError, EOFError, zlib.error):
+        return None
     return needed
 
 
@@ -500,6 +562,6 @@ def _fasta_contains_all_contigs(path: Path, contigs: set[str]) -> bool:
                     remaining.remove(header)
                     if not remaining:
                         return True
-    except OSError:
+    except (OSError, EOFError, zlib.error):
         return False
     return False

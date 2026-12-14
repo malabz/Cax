@@ -103,48 +103,16 @@ def environment_summary() -> dict[str, Optional[str]]:
 
 
 def detect_cactus_version() -> Optional[str]:
-    """Return cactus version using: ``pip show cactus | grep -i ^Version``.
+    """Query the pip on PATH, then the current interpreter's pip."""
 
-    Falls back to ``python -m pip show cactus`` parsing when the pipeline isn't available.
-    """
-
-    # Pipeline per user instruction
-    try:
-        pipe_cmd = "pip show cactus | grep -i ^Version"
-        result = subprocess.run(
-            pipe_cmd,
-            shell=True,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0 and result.stdout:
-            for raw in result.stdout.splitlines():
-                line = raw.strip()
-                if not line:
-                    continue
-                if line.lower().startswith("version"):
-                    # Accept either "Version: x" or "version x"
-                    if ":" in line:
-                        return line.split(":", 1)[1].strip() or None
-                    parts = line.split()
-                    return parts[-1] if parts else None
-    except OSError:
-        pass
-
-    # Fallback without grep/pipes
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "show", "cactus"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if line.lower().startswith("version:"):
-                return line.split(":", 1)[1].strip() or None
-    except OSError:
-        return None
+    for command in (["pip", "show", "cactus"], [sys.executable, "-m", "pip", "show", "cactus"]):
+        try:
+            result = subprocess.run(command, check=False, capture_output=True, text=True)
+        except OSError:
+            continue
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                field, _, value = line.partition(":")
+                if field.strip().lower() == "version" and value.strip():
+                    return value.strip()
     return None

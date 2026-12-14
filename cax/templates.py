@@ -84,7 +84,7 @@ def _template_from_example(path: Path) -> Template | None:
         "out_dir": str(default_out_dir_path),
         "out_seq": str(default_out_dir_path / f"{stem}.txt"),
         "out_hal": str(default_out_dir_path / f"{stem}.hal"),
-        "job_store": "jobstore",
+        "job_store": str(default_out_dir_path / "jobstore"),
     }
     return Template(
         name=f"Example: {stem}",

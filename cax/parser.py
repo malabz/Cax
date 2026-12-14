@@ -1,23 +1,47 @@
 """Parsing utilities that turn cactus-prepare output into structured plans."""
 from __future__ import annotations
 
-from datetime import datetime
 import re
 import shlex
+import warnings
+from datetime import datetime
+from pathlib import Path
 from typing import Iterable, List, Optional
 
 from .models import Plan, PrepareHeader, Round, Step
-
+from .resources import TOIL_COMMANDS
 
 HEADER_GENERATED_RE = re.compile(r"^##\s*generated\s+by\s*:\s*(?P<value>.+)$", re.IGNORECASE)
 HEADER_DATE_RE = re.compile(r"^##\s*date\s*:\s*(?P<value>.+)$", re.IGNORECASE)
 HEADER_COMMIT_RE = re.compile(r"^##\s*cactus\s+commit\s*:\s*(?P<value>.+)$", re.IGNORECASE)
 ROUND_HEADER_RE = re.compile(r"^###\s*Round\s+(?P<index>\d+)\s*$", re.IGNORECASE)
-SECTION_PREPROC_RE = re.compile(r"^##\s*Preprocessor", re.IGNORECASE)
-SECTION_ALIGNMENT_RE = re.compile(r"^##\s*Alignment", re.IGNORECASE)
-SECTION_HALMERGE_RE = re.compile(r"^##\s*HAL\s+merg", re.IGNORECASE)
+SECTION_PREPROC_RE = re.compile(r"^##\s*Preprocessor\s*$", re.IGNORECASE)
+SECTION_ALIGNMENT_RE = re.compile(r"^##\s*Alignment\s*$", re.IGNORECASE)
+SECTION_HALMERGE_RE = re.compile(r"^##\s*HAL\s+merg(?:e|ing)\s*$", re.IGNORECASE)
+SECTION_HEADER_RE = re.compile(r"^##\s+\w")
+SECTION_KINDS = {
+    "preprocess": {"preprocess"},
+    "alignment": {"blast", "align", "hal2fasta"},
+    "halmerge": {"halmerge"},
+}
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 HAL_APPEND_LOG_RE = re.compile(r"^halAppend-(?P<root>.+)\.log$", re.IGNORECASE)
+INTERMEDIATE_HAL_RE = re.compile(r"\.hal\.append\.\d+$")
+HAL_PATH_RE = re.compile(r"\.hal(?:\.append\.\d+)?$")
+
+
+def plural_halmerge_path_indices(tokens: list[str]) -> list[int]:
+    """Return positional HAL indices ``[root_in, sub..., out]`` for ``cactus-halAppendSubtrees``."""
+
+    positional: list[int] = []
+    for idx in range(1, len(tokens)):
+        if tokens[idx].startswith("-"):
+            break
+        positional.append(idx)
+    if len(positional) >= 3:
+        # positional[0] is the Toil jobStore; positional[1:] are [input_hal, sub..., output_hal].
+        return positional[1:]
+    return [i for i, token in enumerate(tokens) if HAL_PATH_RE.search(token)]
 
 
 def _strip_ansi(value: str) -> str:
@@ -35,21 +59,44 @@ def parse_prepare_script(text: str) -> Plan:
 
     lines = [_strip_ansi(line) for line in text.splitlines()]
     header = _parse_header(lines)
+    prepare_args = _extract_prepare_args(header.generated_by)
+    jobstore = prepare_args.get("jobstore")
     preprocess_lines, alignment_lines, halmerge_lines = _split_sections(lines)
 
-    preprocess_steps = _parse_command_lines(preprocess_lines, expected_kind="preprocess")
-    hal_merge_steps = _parse_command_lines(halmerge_lines, default_kind="halmerge")
-    rounds = _parse_rounds(alignment_lines)
+    preprocess_steps = _parse_command_lines(preprocess_lines, jobstore)
+    hal_merge_steps = _parse_command_lines(halmerge_lines, jobstore)
+    rounds = _parse_rounds(alignment_lines, jobstore)
 
-    prepare_args = _extract_prepare_args(header.generated_by)
+    # prepare fills in optional output paths without updating its header.
+    if "out_seq_file" not in prepare_args:
+        for step in preprocess_steps:
+            tokens = _safe_split(step.raw)
+            if step.kind == "preprocess" and len(tokens) > 3 and not tokens[3].startswith("-"):
+                prepare_args["out_seq_file"] = tokens[3]
+                break
+        else:
+            if not rounds or not rounds[0].blast_step:
+                raise ParseError("Unable to determine --outSeqFile from cactus-prepare output")
+            tokens = _safe_split(rounds[0].blast_step.raw)
+            if len(tokens) < 4 or tokens[2].startswith("-"):
+                raise ParseError("Unable to determine seqfile from cactus-blast")
+            prepare_args["out_seq_file"] = tokens[2]
+    if "out_hal" not in prepare_args:
+        for step in reversed(hal_merge_steps):
+            if step.kind == "halmerge" and step.out_files:
+                plural = Path(_safe_split(step.raw)[0]).name == "cactus-halAppendSubtrees"
+                prepare_args["out_hal"] = step.out_files[-1 if plural else 0]
+                break
+        else:
+            if len(rounds) == 1:
+                prepare_args["out_hal"] = rounds[0].target_hal
 
     return Plan(
         header=header,
         preprocess=preprocess_steps,
         rounds=rounds,
         hal_merges=hal_merge_steps,
-        out_seq_file=prepare_args["out_seq_file"],
-        out_dir=prepare_args.get("out_dir"),
+        **prepare_args,
     )
 
 
@@ -83,6 +130,8 @@ def _parse_header(lines: list[str]) -> PrepareHeader:
         raise ParseError("Missing '## date' header")
 
     try:
+        if date_value.endswith("Z"):
+            date_value = date_value[:-1] + "+00:00"
         parsed_date = datetime.fromisoformat(date_value)
     except ValueError as exc:  # pragma: no cover - bad inputs raise clear error
         raise ParseError(f"Cannot parse header date '{date_value}': {exc}") from exc
@@ -98,23 +147,48 @@ def _parse_header(lines: list[str]) -> PrepareHeader:
 
 def _split_sections(lines: list[str]) -> tuple[list[str], list[str], list[str]]:
     current: Optional[str] = None
+    pending_header: str | None = None
     preprocess: list[str] = []
     alignment: list[str] = []
     halmerge: list[str] = []
 
     for line in lines:
         stripped = line.strip()
+        if not stripped:
+            continue
         if SECTION_PREPROC_RE.match(stripped):
-            current = "preprocess"
+            current, pending_header = "preprocess", None
             continue
         if SECTION_ALIGNMENT_RE.match(stripped):
-            current = "alignment"
+            current, pending_header = "alignment", None
             continue
         if SECTION_HALMERGE_RE.match(stripped):
-            current = "halmerge"
+            current, pending_header = "halmerge", None
             continue
-        if stripped.startswith("##") and not stripped.startswith("###"):
+        if current is None:
             continue
+        is_round = ROUND_HEADER_RE.match(stripped)
+        if SECTION_HEADER_RE.match(stripped):
+            pending_header = stripped
+            continue
+        if stripped.startswith("#") and not is_round:
+            continue
+
+        # A free-form ## comment can also precede a normal command. Only
+        # leave the section when the following line changes its grammar.
+        if pending_header:
+            executable = Path(_safe_split(stripped)[0]).name
+            if not (
+                (current == "alignment" and is_round)
+                or (current == "halmerge" and executable == "rm")
+                or _classify_kind(executable) in SECTION_KINDS[current]
+            ):
+                warnings.warn(
+                    f"Skipping unsupported cactus-prepare section {pending_header!r}", stacklevel=2
+                )
+                current = None
+                continue
+            pending_header = None
         if current == "preprocess":
             preprocess.append(line)
         elif current == "alignment":
@@ -127,18 +201,17 @@ def _split_sections(lines: list[str]) -> tuple[list[str], list[str], list[str]]:
 
 def _parse_command_lines(
     lines: Iterable[str],
-    expected_kind: Optional[str] = None,
-    default_kind: Optional[str] = None,
+    jobstore: str | None = None,
 ) -> list[Step]:
     steps: list[Step] = []
     for line in lines:
-        step = _parse_line_to_step(line, expected_kind=expected_kind, default_kind=default_kind)
+        step = _parse_line_to_step(line, jobstore_prefix=jobstore)
         if step:
             steps.append(step)
     return steps
 
 
-def _parse_rounds(alignment_lines: list[str]) -> list[Round]:
+def _parse_rounds(alignment_lines: list[str], jobstore: str | None = None) -> list[Round]:
     rounds: list[Round] = []
     heading = None
     pending_steps: list[tuple[str | None, Step]] = []
@@ -151,7 +224,7 @@ def _parse_rounds(alignment_lines: list[str]) -> list[Round]:
         if match:
             heading = f"Round {match.group('index')}"
             continue
-        step = _parse_line_to_step(line)
+        step = _parse_line_to_step(line, jobstore_prefix=jobstore)
         if step:
             pending_steps.append((heading, step))
 
@@ -204,14 +277,13 @@ def _parse_rounds(alignment_lines: list[str]) -> list[Round]:
     return rounds
 
 
-
-
-
 def _pick_align_hal(align_step: Step) -> str:
+    tokens = _safe_split(align_step.raw)
+    if len(tokens) > 4 and tokens[4].endswith(".hal"):
+        return tokens[4]
     for outfile in align_step.out_files:
         if outfile.endswith(".hal"):
             return outfile
-    tokens = shlex.split(align_step.raw)
     for token in reversed(tokens):
         if token.endswith(".hal"):
             return token
@@ -220,13 +292,10 @@ def _pick_align_hal(align_step: Step) -> str:
 
 def _parse_line_to_step(
     line: str,
-    expected_kind: Optional[str] = None,
-    default_kind: Optional[str] = None,
+    jobstore_prefix: str | None = None,
 ) -> Optional[Step]:
     stripped = line.strip()
-    if not stripped:
-        return None
-    if stripped.startswith("##"):
+    if not stripped or stripped.startswith("#"):
         return None
     tokens = _safe_split(stripped)
     if not tokens:
@@ -234,12 +303,10 @@ def _parse_line_to_step(
     command_tokens, shell_log_file = _strip_trailing_tee_logging(tokens)
     if not command_tokens:
         return None
-    kind = _classify_kind(command_tokens[0], default_kind)
-    if expected_kind and kind != expected_kind:
-        kind = expected_kind
-    jobstore = _extract_jobstore(command_tokens)
-    root = _extract_root(command_tokens, kind)
+    kind = _classify_kind(command_tokens[0])
+    jobstore = _extract_jobstore(command_tokens, jobstore_prefix)
     log_file = _extract_log_file(command_tokens) or shell_log_file
+    root = _extract_root(command_tokens, kind, log_file=log_file)
     out_files = _extract_outputs(command_tokens, kind)
     raw = shlex.join(command_tokens) if command_tokens != tokens else stripped
     return Step(
@@ -266,28 +333,20 @@ def _strip_trailing_tee_logging(tokens: list[str]) -> tuple[list[str], Optional[
     executable argv.
     """
 
-    for pipe_token in ("|", "|&"):
-        pipe_indices = [idx for idx, token in enumerate(tokens) if token == pipe_token]
-        for pipe_index in reversed(pipe_indices):
-            tee_tokens = tokens[pipe_index + 1 :]
-            if len(tee_tokens) != 2 or tee_tokens[0] != "tee":
-                continue
-
-            command_end = pipe_index
-            if (
-                pipe_token == "|"
-                and command_end > 0
-                and tokens[command_end - 1] == "2>&1"
-            ):
-                command_end -= 1
-            if command_end == 0:
-                continue
-            return tokens[:command_end], tee_tokens[1]
-
+    for suffix in (["tee", "-a"], ["tee"]):
+        pipe = len(tokens) - len(suffix) - 2
+        if pipe < 1 or tokens[pipe] not in {"|", "|&"} or tokens[pipe + 1:-1] != suffix:
+            continue
+        if tokens[-1].startswith("-") or tokens[-1] in {"|", "|&", "&&", ";"}:
+            continue
+        if tokens[pipe] == "|" and tokens[pipe - 1] == "2>&1":
+            pipe -= 1
+        if pipe:
+            return tokens[:pipe], tokens[-1]
     return tokens, None
 
 
-def _classify_kind(first_token: str, default_kind: Optional[str]) -> str:
+def _classify_kind(first_token: str, default_kind: str | None = None) -> str:
     mapping = {
         "cactus-preprocess": "preprocess",
         "cactus-blast": "blast",
@@ -299,97 +358,113 @@ def _classify_kind(first_token: str, default_kind: Optional[str]) -> str:
         "cactus-halAppendSubtrees": "halmerge",
         "ramax": "ramax",
         "RaMAx": "ramax",
+        "rm": "other",
     }
-    kind = mapping.get(first_token)
-    if kind:
-        return kind
-    if default_kind:
-        return default_kind
-    return "other"
+    return mapping.get(Path(first_token).name, default_kind or "other")
 
 
-def _extract_jobstore(tokens: list[str]) -> Optional[str]:
-    for idx, tok in enumerate(tokens):
-        if tok.startswith("jobstore/"):
-            return tok
-        if tok in {"--jobStore", "--jobstore"} and idx + 1 < len(tokens):
-            return tokens[idx + 1]
+def option_value(tokens: list[str], *flags: str) -> str | None:
+    """Read a value supplied as either a separate token or a flag assignment."""
+
+    for index, token in enumerate(tokens):
+        name, sep, value = token.partition("=")
+        if name in flags:
+            if sep:
+                return value or None
+            if index + 1 < len(tokens):
+                return tokens[index + 1]
     return None
 
 
-def _extract_root(tokens: list[str], kind: str) -> Optional[str]:
-    if kind == "halmerge":
-        log_root = _extract_halmerge_root_from_log(tokens)
-        if log_root:
-            return log_root
-        if len(tokens) >= 4:
-            return tokens[3]
-    for idx, tok in enumerate(tokens):
-        if tok == "--root" and idx + 1 < len(tokens):
-            return tokens[idx + 1]
+def _extract_jobstore(tokens: list[str], prefix: str | None = None) -> str | None:
+    if not tokens or Path(tokens[0]).name in {"rm", "cp"}:
+        return None
+    explicit = option_value(tokens, "--jobStore", "--jobstore")
+    if explicit:
+        return explicit
+    # Only a positional argument can identify an implicit store. Data paths
+    # and logs under the same directory must never become cleanup targets.
+    if len(tokens) < 2 or tokens[1].startswith("-"):
+        return None
+    candidate = tokens[1]
+    if HAL_PATH_RE.search(candidate) or candidate.endswith((
+        ".fa", ".fa.gz", ".fasta", ".fasta.gz", ".fna", ".fna.gz",
+        ".paf", ".paf.gz", ".txt", ".seq", ".nwk", ".log",
+    )):
+        return None
+    path = candidate.removeprefix("file:")
+    is_toil_cmd = Path(tokens[0]).name in TOIL_COMMANDS
+    if prefix:
+        base = prefix.removeprefix("file:").rstrip("/")
+        if path == base and is_toil_cmd:
+            return candidate
+        if path.startswith(base + "/"):
+            suffix = path[len(base) + 1 :]
+            if is_toil_cmd or suffix.isdigit():
+                return candidate
+    if is_toil_cmd or path.startswith(("jobstore/", "./jobstore/")):
+        return candidate
     return None
 
 
-def _extract_log_file(tokens: list[str]) -> Optional[str]:
-    for idx, tok in enumerate(tokens):
-        if tok in {"--logFile", "--logfile"} and idx + 1 < len(tokens):
-            return tokens[idx + 1]
+def _extract_root(
+    tokens: list[str], kind: str, log_file: str | None = None
+) -> str | None:
+    root = option_value(tokens, "--root")
+    if root or kind != "halmerge":
+        return root
+    log_file = log_file or _extract_log_file(tokens)
+    if log_file:
+        match = HAL_APPEND_LOG_RE.match(Path(log_file).name)
+        if match:
+            return match.group("root")
+    # The singular form names the attachment point after the two HALs.
+    # In the plural form the second HAL is the first subtree, not a name.
+    if Path(tokens[0]).name == "cactus-halAppendSubtrees":
+        hals = plural_halmerge_path_indices(tokens)
+        if len(hals) > 2:
+            return Path(tokens[hals[1]]).stem
+        return None
+    hals = [i for i, token in enumerate(tokens) if HAL_PATH_RE.search(token)]
+    if len(hals) >= 2:
+        index = hals[1] + 1
+        if index < len(tokens) and not tokens[index].startswith("-"):
+            return tokens[index]
+        return Path(tokens[hals[1]]).stem
     return None
+
+
+def _extract_log_file(tokens: list[str]) -> str | None:
+    return option_value(tokens, "--logFile", "--logfile")
 
 
 def _extract_outputs(tokens: list[str], kind: str) -> list[str]:
-    outputs: list[str] = []
-    def _maybe_add(token: str) -> None:
-        if any(token.endswith(suffix) for suffix in (".paf", ".hal", ".fa", ".fa.gz", ".fasta", ".txt")):
-            outputs.append(token)
-
     if kind == "blast":
-        for token in tokens:
-            if token.endswith(".paf"):
-                outputs.append(token)
-    elif kind in {"align", "ramax"}:
-        for token in tokens:
-            if token.endswith(".hal"):
-                outputs.append(token)
-    elif kind == "hal2fasta":
-        for idx, token in enumerate(tokens):
-            if token in {">", ">>"} and idx + 1 < len(tokens):
-                outputs.append(tokens[idx + 1])
-            elif token.endswith((".fa", ".fa.gz", ".fasta")):
-                outputs.append(token)
-    elif kind == "halmerge":
-        for token in tokens:
-            if token.endswith(".hal"):
-                outputs.append(token)
-    else:
-        for token in tokens:
-            _maybe_add(token)
-    return outputs
-
-
-def _extract_halmerge_root_from_log(tokens: list[str]) -> Optional[str]:
-    log_file = _extract_log_file(tokens)
-    if not log_file:
-        return None
-    log_name = log_file.split("/")[-1]
-    match = HAL_APPEND_LOG_RE.match(log_name)
-    if match:
-        return match.group("root")
-    return None
+        return [token for token in tokens if token.endswith((".paf", ".paf.gz"))]
+    if kind == "align" and len(tokens) > 4 and tokens[4].endswith(".hal"):
+        return [tokens[4]]
+    if kind in {"align", "ramax"}:
+        return [token for token in tokens if token.endswith(".hal")]
+    if kind == "hal2fasta":
+        output = option_value(tokens, ">", ">>", "--outFaPath")
+        if output:
+            return [output]
+        return [token for token in tokens if token.endswith((".fa", ".fa.gz", ".fasta", ".fasta.gz"))]
+    if kind == "halmerge":
+        if Path(tokens[0]).name == "cactus-halAppendSubtrees":
+            return [tokens[i] for i in plural_halmerge_path_indices(tokens)]
+        return [token for token in tokens if HAL_PATH_RE.search(token)]
+    if kind == "preprocess":
+        return [token for token in tokens if token.endswith((".fa", ".fa.gz", ".fasta", ".txt"))]
+    return []
 
 
 def _extract_prepare_args(command: str) -> dict[str, str]:
     tokens = _safe_split(command)
-    results: dict[str, str] = {}
-    flag_to_key = {"--outSeqFile": "out_seq_file", "--outDir": "out_dir", "--outHal": "out_hal"}
-    idx = 0
-    while idx < len(tokens):
-        token = tokens[idx]
-        if token in flag_to_key and idx + 1 < len(tokens):
-            results[flag_to_key[token]] = tokens[idx + 1]
-            idx += 2
-            continue
-        idx += 1
-    if "out_seq_file" not in results:
-        raise ParseError("Unable to extract --outSeqFile from cactus-prepare command")
-    return results
+    fields = {
+        "out_seq_file": ("--outSeqFile",),
+        "out_dir": ("--outDir",),
+        "out_hal": ("--outHal",),
+        "jobstore": ("--jobStore", "--jobstore"),
+    }
+    return {key: value for key, flags in fields.items() if (value := option_value(tokens, *flags))}

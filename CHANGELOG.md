@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.0] - 2026-12-13
+
+### Cactus 4.0 compatibility
+- Added full support for Cactus `v4.0.0` while preserving backward compatibility with Cactus `v3.x` (both legacy single-subtree and `v3.1.3+` tee-logged `.paf.gz` / `cactus-halAppendSubtrees` plans).
+- Preserved Cactus `v4.0.0` `--validate` flags on Cactus alignment rounds, exposed `--noValidate` in the prepare wizard, and kept RaMAx rounds free of automatic validation unless explicitly added.
+- Filtered `--hdf5Codec` out of steps that reject it (`cactus-preprocess`, `cactus-blast`, `cactus-hal2fasta`) while keeping it on `cactus-align` and `cactus-halAppendSubtrees`, with codec compatibility guidance in the wizard.
+- Upgraded `Dockerfile`, `cactus-install.sh`, and `docker-build-legacy.sh` defaults to Cactus `v4.0.0`, added full `x86-64-v3` CPU feature detection (with legacy fallback/warnings), and verified `pgrealign` and `edlib` installation.
+
+### Planner, parser & RaMAx integration
+- Derived a deterministic leaf-only seqfile (`<stem>.ramax.txt`) for RaMAx containing the full named guide tree and preprocessed leaf mappings (stripping leading `*` prefixes), preventing recent RaMAx builds from failing on yet-to-be-generated ancestral FASTA entries.
+- Fixed HAL merge planning across legacy `halAppendSubtree`, single-batch `cactus-halAppendSubtrees`, multi-batch `--halAppendBatchSize` chains (`.hal.append.<N>` and `rm -f` cleanup), and non-`.hal` `--outHal` paths, eliminating inverted `cp` replacements and propagating RaMAx subtree coverage across batches.
+- Fixed parser support for `.paf.gz` blast outputs, absolute and `file:` Toil job stores, `--flag=value` options, absolute executable paths, `tee` logging variants, ISO-8601 `Z` dates on Python 3.10, and isolated unknown `##` sections with warnings.
+
+### Resume, tree & CLI
+- Added gzipped `.paf.gz` contig consistency checks on resume, stripped `--consCores`/`--lastzCores` from canonical resume keys so thread-budget changes do not invalidate completed steps, and recorded `cactus_commit` in `run_state.json` to warn on cross-version resumes.
+- Aligned fallback unnamed ancestor numbering with upstream Cactus breadth-first rules, preserved decimal internal node labels (such as posterior probabilities), verified multifurcating tree support across Mash/planner/UI, and removed `shell=True` from environment detectors.
+- Restricted automatic output cleanup to declared plan paths (with default `./jobstore` fallback only when `--outDir` is set and `--jobStore` is omitted) and placed auto/template default job stores inside each run output directory.
+
+### Documentation & tests
+- Updated `README.md`, `doc/run-with-ui.md`, and `site/src/App.tsx` for Cactus `v4.0.0` compatibility and corrected CLI examples (`cax ui` / `cax auto`).
+- Added golden fixtures from Cactus `v3.1.4` and `v4.0.0` (including batched merges, `--hdf5Codec`, and multifurcations) and expanded the test suite to 150 tests passing on Python 3.10 and 3.12, plus end-to-end verification on `evolverMammals` with Cactus `4.0.0` and RaMAx `1.1.2`.
+
 ## [0.7.1] - 2026-07-31
 
 ### CLI

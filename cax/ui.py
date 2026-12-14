@@ -28,6 +28,7 @@ from rich.text import Text
 from . import mash_auto as mash_auto_module, planner, resources, seq_cache, tree_utils
 from .models import Plan, Round, RunSettings, Step
 from .planner import PlannedCommand
+from .resume import cactus_commit_warning, load_run_state_file
 from .runner import PlanRunner, RunnerEvent
 
 
@@ -1448,12 +1449,14 @@ class RunSettingsScreen(Screen[RunSettings | None]):
         current: RunSettings,
         compact: bool,
         resume_available: bool = False,
+        resume_warning: str | None = None,
     ):
         super().__init__()
         self.plan = plan
         self.current = current
         self.compact = compact
         self.resume_available = resume_available
+        self.resume_warning = resume_warning
         self._content: Static | None = None
         self._status: Static | None = None
         self._view_mode: str = "summary"
@@ -1889,13 +1892,18 @@ class RunSettingsScreen(Screen[RunSettings | None]):
         text.append(f"{self._shorten(self.plan.out_dir or '-', preview_width)}\n")
         text.append("outSeqFile: ", style="dim")
         text.append(f"{self._shorten(self.plan.out_seq_file or '-', preview_width)}\n")
-        jobstore = self._first_jobstore()
+        if self.plan.out_hal:
+            text.append("outHal: ", style="dim")
+            text.append(f"{self._shorten(self.plan.out_hal, preview_width)}\n")
+        jobstore = self.plan.jobstore or self._first_jobstore()
         if jobstore:
             text.append("JobStore: ", style="dim")
             text.append(f"{self._shorten(jobstore, preview_width)}\n")
         if self.resume_available:
             text.append("Resume state: ", style="dim")
             text.append("available\n" if self._resume_enabled else "available, disabled\n")
+            if self._resume_enabled and self.resume_warning:
+                text.append(self.resume_warning + "\n", style="bold yellow")
 
         current_section: str | None = None
         for item_id, label, value, section, help_text in self._items():
@@ -2522,6 +2530,10 @@ class PlanUIApp(App[UIResult]):
             self.run_settings,
             compact=self._is_compact(),
             resume_available=self.resume_available,
+            resume_warning=cactus_commit_warning(
+                load_run_state_file(self._run_state_path).get("cactus_commit"),
+                self.plan.header.cactus_commit,
+            ),
         )
         self.push_screen(screen, self._finalize_run_settings)
 
@@ -2545,6 +2557,9 @@ class PlanUIApp(App[UIResult]):
                 else self.run_settings.memory_limit_bytes
             ),
         )
+        derived_seqfile = planner.ramax_seqfile_path(self.plan)
+        if any(cmd.is_ramax and derived_seqfile in cmd.command for cmd in commands):
+            planner.ensure_ramax_seqfile(self.plan, base_dir=self.base_dir)
         lines = [cmd.shell_preview() for cmd in commands]
         output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if notify_detail:

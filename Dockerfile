@@ -70,7 +70,7 @@ FROM condaforge/miniforge3:26.3.2-3
 
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
-ARG CACTUS_VERSION=v3.2.1
+ARG CACTUS_VERSION=v4.0.0
 ARG CACTUS_LEGACY=0
 ARG CACTUS_TARBALL=
 ARG MASH_VERSION=2.3
@@ -96,6 +96,7 @@ RUN case "${TARGETARCH:-amd64}" in \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       ca-certificates \
+      git \
       libcurl4 \
       libgomp1 \
       libhdf5-103-1 \
@@ -145,9 +146,6 @@ RUN --mount=type=bind,source=.,target=/context,readonly \
       CACTUS_DOWNLOAD_DIR=/tmp/cactus-download \
       CACTUS_INSTALL_ROOT=/opt \
       CACTUS_TARBALL="${cactus_tarball}" \
-      GIT_CONFIG_COUNT=1 \
-      GIT_CONFIG_KEY_0=safe.directory \
-      GIT_CONFIG_VALUE_0='*' \
       /tmp/cactus-install.sh \
     && cactus_dir="$(find /opt -maxdepth 1 -type d -name 'cactus-bin*' | sort | head -n 1)" \
     && test -n "${cactus_dir}" \

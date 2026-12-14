@@ -19,7 +19,6 @@ from . import (
     planner,
     resources,
     seq_cache,
-    templates,
     ui as ui_module,
 )
 from .models import Plan, RunSettings
@@ -67,24 +66,21 @@ def _load_prepare_text(
     raise typer.Exit(code=1)
 
 
+def _load_plan(prepare_args: str | None, from_file: Path | None, executable: str) -> Plan:
+    text = _load_prepare_text(prepare_args, from_file, executable=executable)
+    plan = parser.parse_prepare_script(text)
+    notice = command_prompt.codec_notice(plan.header.generated_by)
+    if notice:
+        typer.echo(f"[cax] {notice}", err=True)
+    return plan
+
+
 def _build_prepare_args_from_seqfile(seqfile: Path) -> str:
-    seqfile = seqfile.expanduser()
-    stem = seqfile.stem or "run"
-    out_dir = templates.default_output_dir(stem)
-    out_seq = out_dir / f"{stem}.txt"
-    out_hal = out_dir / f"{stem}.hal"
-    tokens = [
-        str(seqfile),
-        "--outDir",
-        str(out_dir),
-        "--outSeqFile",
-        str(out_seq),
-        "--outHal",
-        str(out_hal),
-        "--jobStore",
-        "jobstore",
-    ]
-    return shlex.join(tokens)
+    defaults = command_prompt.build_prepare_defaults(str(seqfile.expanduser()))
+    result = command_prompt.build_prepare_command(defaults)
+    if result is None:
+        raise typer.BadParameter("A seqfile path is required.")
+    return result.args
 
 
 def _ensure_single_input(
@@ -238,10 +234,11 @@ def ui(
             raise typer.Exit(code=2)
 
     out_dir_preview, job_store_preview = _prepare_plan_preview(executable, prepare_args, from_file)
-    resume_preselected = _ensure_clean_environment(out_dir_preview, job_store_preview)
+    resume_preselected = _ensure_clean_environment(
+        out_dir_preview, job_store_preview, prepared=from_file is not None
+    )
     run_settings.resume = resume_preselected
-    text = _load_prepare_text(prepare_args, from_file, executable=executable)
-    plan = parser.parse_prepare_script(text)
+    plan = _load_plan(prepare_args, from_file, executable)
 
     base_dir = Path.cwd()
     out_seq_path = _resolve_path(plan.out_seq_file)
@@ -465,11 +462,12 @@ def auto(
             prepare_args,
             from_file,
         )
-        run_settings.resume = _ensure_clean_environment(out_dir_preview, job_store_preview)
+        run_settings.resume = _ensure_clean_environment(
+            out_dir_preview, job_store_preview, prepared=from_file is not None
+        )
     else:
         run_settings.resume = False
-    text = _load_prepare_text(prepare_args, from_file, executable=executable)
-    plan = parser.parse_prepare_script(text)
+    plan = _load_plan(prepare_args, from_file, executable)
 
     base_dir = Path.cwd()
     out_seq_path = _resolve_path(plan.out_seq_file)
@@ -562,6 +560,9 @@ def auto(
                 thread_count=run_settings.thread_count,
                 memory_limit_bytes=run_settings.memory_limit_bytes,
             )
+            derived_seqfile = planner.ramax_seqfile_path(plan)
+            if any(cmd.is_ramax and derived_seqfile in cmd.command for cmd in commands):
+                planner.ensure_ramax_seqfile(plan, base_dir=base_dir)
             output_path = export_commands.expanduser()
             if not output_path.is_absolute():
                 output_path = base_dir / output_path
@@ -684,35 +685,47 @@ def _prepare_plan_preview(
         try:
             text = Path(from_file).read_text(encoding="utf-8")
             plan = parser.parse_prepare_script(text)
-            return plan.out_dir, None
+            job_store = plan.jobstore
+            if not job_store and plan.out_dir:
+                all_steps = [
+                    *plan.preprocess,
+                    *[
+                        step
+                        for r in plan.rounds
+                        for step in (r.blast_step, r.align_step, *r.hal2fasta_steps)
+                        if step is not None
+                    ],
+                    *plan.hal_merges,
+                ]
+                if any(
+                    step.jobstore
+                    and step.jobstore.removeprefix("file:").startswith(("jobstore/", "./jobstore/"))
+                    for step in all_steps
+                ):
+                    job_store = "jobstore"
+            return plan.out_dir, job_store
         except OSError:
             return None, None
     if prepare_args is None:
         return None, None
     tokens = shlex.split(prepare_args)
-    out_dir_path = _discover_out_dir(tokens)
-    out_dir = str(out_dir_path) if out_dir_path else None
-    job_store = _extract_flag(tokens, "--jobStore") or _extract_flag(tokens, "--jobstore")
-    # Some users may pass --jobStore=file:/path or jobstore=...; leave as-is for now.
+    # A seqfile's parent may contain unrelated inputs. Only an explicit
+    # output directory is eligible for recursive cleanup.
+    out_dir = parser.option_value(tokens, "--outDir")
+    job_store = parser.option_value(tokens, "--jobStore", "--jobstore")
+    if not job_store and out_dir:
+        # cactus-prepare defaults to ./jobstore when --jobStore is omitted.
+        job_store = "jobstore"
     return out_dir, job_store
-
-
-def _extract_flag(tokens: list[str], flag: str) -> Optional[str]:
-    for idx, tok in enumerate(tokens):
-        if tok == flag and idx + 1 < len(tokens):
-            return tokens[idx + 1]
-        if tok.startswith(flag + "="):
-            return tok.split("=", 1)[1]
-    return None
 
 
 def _discover_out_dir(tokens: list[str]) -> Optional[Path]:
     """Infer the output directory from cactus-prepare style tokens."""
 
-    out_dir = _extract_flag(tokens, "--outDir")
+    out_dir = parser.option_value(tokens, "--outDir")
     if out_dir:
         return Path(out_dir).expanduser()
-    out_seq = _extract_flag(tokens, "--outSeqFile")
+    out_seq = parser.option_value(tokens, "--outSeqFile")
     if out_seq:
         seq_path = Path(out_seq).expanduser()
         try:
@@ -723,7 +736,9 @@ def _discover_out_dir(tokens: list[str]) -> Optional[Path]:
     return None
 
 
-def _ensure_clean_environment(out_dir: Optional[str], job_store: Optional[str]) -> bool:
+def _ensure_clean_environment(
+    out_dir: str | None, job_store: str | None, *, prepared: bool = False
+) -> bool:
     """Before running cactus-prepare, optionally clean existing output directories.
 
     返回值：True 表示用户选择保留现有目录以便断点续跑；False 表示已清理或无需保留。
@@ -732,29 +747,34 @@ def _ensure_clean_environment(out_dir: Optional[str], job_store: Optional[str]) 
     candidates: list[Path] = []
     run_state_path: Optional[Path] = None
     if out_dir:
-        out_path = _resolve_path(out_dir)
+        out_path = Path(out_dir.removeprefix("file:")).expanduser()
         run_state_path = out_path / "logs" / "run_state.json"
-        candidates.append(out_path)
+        # A saved plan may live here and depends on the annotated seqfile.
+        if not prepared:
+            candidates.append(out_path)
     if job_store:
-        job_path = _resolve_path(job_store)
-        candidates.append(job_path)
-    # When no explicit jobStore is supplied, Toil uses subdirectories jobstore/0, etc.
-    candidates.append(Path.cwd() / "jobstore")
+        candidates.append(Path(job_store.removeprefix("file:")).expanduser())
 
     existing: list[Path] = []
     seen: set[Path] = set()
     for path in candidates:
         resolved = path.resolve()
+        if path.is_symlink() or any(
+            root.resolve().is_relative_to(resolved) for root in (Path.cwd(), Path.home())
+        ):
+            continue
+        if prepared and run_state_path and run_state_path.resolve().is_relative_to(resolved):
+            continue
         if resolved.exists() and resolved not in seen:
             seen.add(resolved)
             existing.append(resolved)
 
-    if not existing:
+    resume_available = run_state_path is not None and run_state_path.exists()
+    if not existing and not resume_available:
         return False
 
-    resume_available = run_state_path is not None and run_state_path.exists()
-
-    typer.echo("[cax] Detected existing paths:")
+    if existing:
+        typer.echo("[cax] Detected existing paths:")
     for path in existing:
         try:
             relative = path.relative_to(Path.cwd())
@@ -769,9 +789,9 @@ def _ensure_clean_environment(out_dir: Optional[str], job_store: Optional[str]) 
         ):
             typer.echo("[cax] Keeping existing outputs; continuing.")
             return True
-        typer.echo("[cax] Cleaning outputs and restarting.")
+        typer.echo("[cax] Restarting without resume.")
     else:
-        typer.echo("[cax] No run_state.json found; cleaning old outputs and jobStore before starting.")
+        typer.echo("[cax] No run_state.json found. Cleaning the listed paths before starting.")
 
     for path in existing:
         if not path.exists():

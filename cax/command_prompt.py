@@ -19,6 +19,7 @@ from textual.screen import Screen
 from textual.widgets import Header, Input, Static
 
 from . import history, templates
+from .parser import option_value
 
 
 SUPPORTED_INPUT_SUFFIXES = {".txt", ".seq", ".fa", ".fasta", ".fna", ".nwk", ".newick"}
@@ -41,6 +42,7 @@ ADVANCED_OPTION_PRIORITY = (
     "--maskMode",
     "--branchScale",
     "--configFile",
+    "--noValidate",
     "--hdf5Codec",
     "--includeRoot",
     "--script",
@@ -355,6 +357,22 @@ def _parse_prepare_help_options(help_text: str) -> list[PrepareOption]:
                 current = updated
     priority = {flag: index for index, flag in enumerate(ADVANCED_OPTION_PRIORITY)}
     return sorted(options, key=lambda option: priority.get(option.flag, len(priority)))
+
+
+def codec_notice(args: str) -> str:
+    """Explain the scope of the HAL compression setting in mixed workflows."""
+
+    try:
+        tokens = shlex.split(args)
+    except ValueError:
+        return ""
+    codec = option_value(tokens, "--hdf5Codec")
+    if not codec:
+        return ""
+    notice = "CAX keeps --hdf5Codec only on supported steps."
+    if codec in {"zstd", "lz4"}:
+        notice += " Older HAL/RaMAx tools may not read zstd or lz4."
+    return notice
 
 
 def _advanced_token_parts(raw: str) -> tuple[str, str]:
@@ -1353,7 +1371,10 @@ class PrepareCommandPrompt(App[PromptResult]):
         input_label = state.input_file or "<input>"
         output_label = state.output_dir or "<out>"
         advanced_label = f" + {state.advanced_args}" if state.advanced_args else ""
-        self._preview.update(f"Preview: cactus-prepare {input_label} -> {output_label}{advanced_label}")
+        preview = f"Preview: cactus-prepare {input_label} -> {output_label}{advanced_label}"
+        notice = codec_notice(state.advanced_args)
+        self._preview.styles.height = "auto" if notice else 2
+        self._preview.update(f"{preview}\n{notice}" if notice else preview)
 
     def _update_status(self, message: str) -> None:
         if self._status:

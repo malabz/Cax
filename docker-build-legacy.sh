@@ -6,6 +6,9 @@ cd "${SCRIPT_DIR}"
 
 IMAGE="${IMAGE:-pingluzhang/cax}"
 VERSION="${VERSION:-$(cat VERSION)}"
+CACTUS_VERSION="${CACTUS_VERSION:-v4.0.0}"
+CACTUS_VERSION="v${CACTUS_VERSION#v}"
+LEGACY_ARCHIVE="cactus-bin-legacy-${CACTUS_VERSION}.tar.gz"
 CACTUS_LEGACY_TARBALL="${CACTUS_LEGACY_TARBALL:-}"
 RAMAX_REF="${RAMAX_REF:-master}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
@@ -21,12 +24,13 @@ trap cleanup EXIT
 build_args=(
   --platform linux/amd64
   --build-arg CACTUS_LEGACY=1
+  --build-arg CACTUS_VERSION="${CACTUS_VERSION}"
   --build-arg RAMAX_REF="${RAMAX_REF}"
   --build-arg BUILD_JOBS="${BUILD_JOBS}"
 )
 
-if [[ -z "${CACTUS_LEGACY_TARBALL}" && -f cactus-bin-legacy-v3.2.1.tar.gz ]]; then
-  CACTUS_LEGACY_TARBALL="cactus-bin-legacy-v3.2.1.tar.gz"
+if [[ -z "${CACTUS_LEGACY_TARBALL}" && -f "${LEGACY_ARCHIVE}" ]]; then
+  CACTUS_LEGACY_TARBALL="${LEGACY_ARCHIVE}"
 fi
 
 if [[ -n "${CACTUS_LEGACY_TARBALL}" ]]; then
@@ -43,7 +47,7 @@ if [[ -n "${CACTUS_LEGACY_TARBALL}" ]]; then
     build_args+=(--build-arg CACTUS_TARBALL="${CACTUS_LEGACY_TARBALL}")
   fi
 else
-  echo "No local legacy Cactus tarball found; Docker will download cactus-bin-legacy-v3.2.1.tar.gz."
+  echo "No local legacy Cactus tarball found; Docker will download ${LEGACY_ARCHIVE}."
 fi
 
 docker build "${build_args[@]}" \

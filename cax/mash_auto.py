@@ -505,7 +505,7 @@ def _parse_out_seq_file_map(path: Path) -> dict[str, str]:
         parts = stripped.split()
         if len(parts) < 2:
             continue
-        name = parts[0]
+        name = parts[0].removeprefix("*")
         source = " ".join(parts[1:])
         mapping[name] = source
     return mapping

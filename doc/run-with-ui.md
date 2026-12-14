@@ -2,6 +2,8 @@
 
 The interactive UI is the default way to inspect a `cactus-prepare` plan before running it. It is useful when you want to review every round, toggle RaMAx for selected subtrees, adjust run settings, and export or execute the resulting command list.
 
+CAX reads Cactus v3.x plans, including the v3.1.3+ compressed PAF format, and recommends Cactus v4.0.0. Cactus v4.0.0 also supports guide trees with more than two children at a node.
+
 ## Launch the UI
 
 Run the entry point directly:
@@ -20,16 +22,20 @@ If you do not pass `--prepare-args` or `--from-file`, a Textual setup screen ope
 - Press **F3** to choose from Evolver examples bundled with the package or from your own `~/.cax/templates.json`.
 - Press **F4** to recall an entry from `~/.cax/history.json`. The setup screen keeps the 20 most recent commands and lets you delete entries from the history window.
 
-Scripted usage is also supported:
+Cactus v4.0.0 adds `--validate` to every `cactus-align` command by default. Enter `--noValidate` in the advanced arguments to disable it. CAX preserves the generated setting on Cactus rounds and does not add a validation step to RaMAx rounds.
+
+CAX filters `--hdf5Codec` from preprocessing, blast and FASTA extraction, keeping it on alignment and batched HAL merging. Stick with `deflate` when using older HAL or RaMAx tools that may lack `zstd` or `lz4` support.
+
+You can also supply the prepare arguments directly.
 
 ```bash
-cax --prepare-args "examples/evolverMammals.txt --outDir steps-output --outSeqFile ... --outHal ... --jobStore jobstore"
+cax ui --prepare-args "examples/evolverMammals.txt --outDir steps-output --outSeqFile steps-output/evolverMammals.txt --outHal steps-output/evolverMammals.hal --jobStore steps-output/jobstore"
 ```
 
 Or load an existing `cactus-prepare` output:
 
 ```bash
-cax --from-file steps-output/prepare_output.txt
+cax ui --from-file steps-output/prepare_output.txt
 ```
 
 CAX detects a CPU/memory budget before running `cactus-prepare`. Detection
@@ -43,7 +49,7 @@ command line. A value above the detected runtime budget is rejected.
 
 ## Prepare and resume behavior
 
-Before running `cactus-prepare`, CAX infers the effective output directory from the generated or supplied `--outDir`. It then offers to delete existing `--outDir` and `--jobStore` paths so the run starts cleanly.
+For a fresh run, CAX cleans the selected output directory and the job store specified by the plan. Keep unrelated data outside those directories. Loading a saved plan with `--from-file` preserves its prepared output directory and annotated seqfile. If the recorded Cactus commit changes, use a fresh job store and rerun from the beginning.
 
 If `logs/run_state.json` is present and you choose to keep existing outputs, the UI opens directly into a resume view inside Run Settings. That view shows which steps can be skipped, which will rerun, and where execution resumes.
 

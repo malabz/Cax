@@ -1,20 +1,54 @@
 #!/usr/bin/env bash
+# A virtual machine can expose AVX2 while masking other x86-64-v3 features.
+# Check each visible processor and fall back if the flag list is unavailable.
+cpu_supports_x86_64_v3() {
+  local cpuinfo="${1:-/proc/cpuinfo}" line flags feature seen=0
+  if [[ ! -r "$cpuinfo" ]]; then
+    echo "Cannot read $cpuinfo to verify x86-64-v3." >&2
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^flags[[:space:]]*: ]] || continue
+    seen=1
+    flags=" ${line#*:} "
+    for feature in avx avx2 bmi1 bmi2 f16c fma movbe; do
+      if [[ "$flags" != *" $feature "* ]]; then
+        echo "Missing x86-64-v3 CPU flag: $feature" >&2
+        return 1
+      fi
+    done
+    if [[ "$flags" != *" abm "* && ( "$flags" != *" lzcnt "* || "$flags" != *" popcnt "* ) ]]; then
+      echo "Missing x86-64-v3 CPU flags: abm or lzcnt + popcnt" >&2
+      return 1
+    fi
+  done < "$cpuinfo"
+  if [[ "$seen" -eq 0 ]]; then
+    echo "No CPU flags found in $cpuinfo to verify x86-64-v3." >&2
+    return 1
+  fi
+}
+
+# Allow the CPU check to be tested without starting an installation.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -Eeuo pipefail
 
 REPO="ComparativeGenomicsToolkit/cactus"
 GITHUB_HOST="https://github.com"
 SCRIPT_NAME="$(basename "$0")"
-DEFAULT_CACTUS_VERSION="v3.2.1"
+DEFAULT_CACTUS_VERSION="v4.0.0"
 
 # Default: keep downloads and installation under the current directory.
 DOWNLOAD_DIR="${CACTUS_DOWNLOAD_DIR:-$PWD}"
 INSTALL_ROOT="${CACTUS_INSTALL_ROOT:-$PWD}"
 
 # Optional:
-#   CACTUS_VERSION=v3.2.1    Pin a specific version.
+#   CACTUS_VERSION=v4.0.0    Pin a specific version.
 #   CACTUS_LEGACY=1          Force the legacy build.
 #   CACTUS_LEGACY=0          Force the regular build.
-#   CACTUS_LEGACY=auto       Default: use legacy automatically when AVX2 is unavailable.
+#   CACTUS_LEGACY=auto       Default: use legacy automatically when x86-64-v3 is unavailable.
 #   CACTUS_TARBALL=/path     Use a pre-downloaded Cactus tarball.
 VERSION_OVERRIDE="${CACTUS_VERSION:-}"
 LEGACY_MODE="${CACTUS_LEGACY:-auto}"
@@ -44,13 +78,13 @@ Options:
       Show this help message and exit.
 
 Environment variables:
-  CACTUS_VERSION=v3.2.1
-      Select a specific version. Both v3.2.1 and 3.2.1 are accepted. If unset,
+  CACTUS_VERSION=v4.0.0
+      Select a specific version. Both v4.0.0 and 4.0.0 are accepted. If unset,
       ${DEFAULT_CACTUS_VERSION} is used.
 
   CACTUS_LEGACY=auto|1|0
       Select the legacy binary package. Default is auto: on x86_64, use the
-      legacy package automatically when AVX2 is unavailable. Set to 1 to force
+      legacy package automatically when x86-64-v3 is unavailable. Set to 1 to force
       legacy, or 0 to force the regular package.
 
   CACTUS_DOWNLOAD_DIR=/path/to/downloads
@@ -65,9 +99,9 @@ Environment variables:
 
 Examples:
   ./${SCRIPT_NAME}
-  ./${SCRIPT_NAME} /path/to/cactus-bin-v3.2.1.tar.gz
-  CACTUS_VERSION=v3.2.1 ./${SCRIPT_NAME}
-  CACTUS_TARBALL=/path/to/cactus-bin-v3.2.1.tar.gz ./${SCRIPT_NAME}
+  ./${SCRIPT_NAME} /path/to/cactus-bin-v4.0.0.tar.gz
+  CACTUS_VERSION=v4.0.0 ./${SCRIPT_NAME}
+  CACTUS_TARBALL=/path/to/cactus-bin-v4.0.0.tar.gz ./${SCRIPT_NAME}
   CACTUS_LEGACY=1 CACTUS_INSTALL_ROOT="\$HOME/opt" ./${SCRIPT_NAME}
 EOF
 }
@@ -117,11 +151,12 @@ fi
 need_cmd tar
 need_cmd grep
 need_cmd sed
+need_cmd git
 need_cmd python
 if [[ -n "$LOCAL_TARBALL" ]]; then
-  log "Required commands found: tar, grep, sed, python"
+  log "Required commands found: tar, grep, sed, git, python"
 else
-  log "Required commands found: curl, tar, grep, sed, python"
+  log "Required commands found: curl, tar, grep, sed, git, python"
 fi
 
 python - <<'PY' || die "The active Conda environment must use Python >= 3.10"
@@ -146,6 +181,17 @@ if [[ -n "$LOCAL_TARBALL" ]]; then
   URL="not used"
   log "Local tarball: ${TARBALL_PATH}"
   log "Version inferred from tarball: ${TAG}"
+  if [[ "$(uname -m)" == "x86_64" && "$TARBALL" != *legacy* ]]; then
+    if [[ "$TAG" == v3.* ]]; then
+      if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+        log "WARNING: AVX2 not detected; non-legacy Cactus 3 tarball may fail with SIGILL. Consider the legacy tarball."
+      fi
+    else
+      if ! cpu_supports_x86_64_v3 /proc/cpuinfo; then
+        log "WARNING: x86-64-v3 CPU features not detected; non-legacy Cactus ${TAG} tarball may fail with SIGILL. Consider the legacy tarball."
+      fi
+    fi
+  fi
 else
   if [[ -n "$VERSION_OVERRIDE" ]]; then
     step "Using user-specified Cactus version"
@@ -164,8 +210,18 @@ else
   case "$LEGACY_MODE" in
     auto)
       USE_LEGACY=0
-      if [[ "$(uname -m)" == "x86_64" ]] && ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
-        USE_LEGACY=1
+      if [[ "$(uname -m)" == "x86_64" ]]; then
+        if [[ "$TAG" == v3.* ]]; then
+          if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+            log "AVX2 unavailable. Using the legacy Cactus 3 package."
+            USE_LEGACY=1
+          fi
+        elif ! cpu_supports_x86_64_v3; then
+          log "x86-64-v3 unavailable or unverified. Using the legacy Cactus package."
+          USE_LEGACY=1
+        else
+          log "x86-64-v3 CPU flags verified."
+        fi
       fi
       ;;
     1|true|TRUE|yes|YES|y|Y)
@@ -284,8 +340,9 @@ tar -xzf "$TARBALL_PATH" -C "$INSTALL_ROOT"
 
 [[ -d "$CACTUS_DIR" ]] || die "Directory not found after extraction: $CACTUS_DIR"
 [[ -d "${CACTUS_DIR}/bin" ]] || die "Missing ${CACTUS_DIR}/bin"
-[[ -d "${CACTUS_DIR}/lib" ]] || die "Missing ${CACTUS_DIR}/lib"
-log "Extraction complete; bin/lib directory checks passed."
+# Static releases may have no shared libraries.
+mkdir -p "${CACTUS_DIR}/lib"
+log "Extraction complete."
 
 step "Configuring Cactus environment variables for this install process"
 export CACTUS_DIR
@@ -297,11 +354,22 @@ log "Temporarily updated PATH/PYTHONPATH/LD_LIBRARY_PATH."
 
 step "Installing Cactus Python package and Toil dependencies"
 cd "$CACTUS_DIR"
+# Release setup.py reads its bundled Git revision and resolves relative
+# dependencies from this directory. Older releases do not ship pgrealign.
+HAS_PGREALIGN=0
+if grep -Fq 'file:./submodules/pgrealign' setup.py; then
+  HAS_PGREALIGN=1
+  [[ -f submodules/pgrealign/pyproject.toml ]] || die "Incomplete Cactus release: missing submodules/pgrealign"
+fi
 
 log "Upgrading setuptools/pip/wheel..."
 python -m pip install -U setuptools pip wheel
 log "Installing Cactus Python package..."
-python -m pip install -U .
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$(pwd -P)" \
+  python -m pip install -U .
+if [[ "$HAS_PGREALIGN" -eq 1 ]]; then
+  python -c 'import edlib, pgrealign, sonLib' || die "Could not import Cactus Python dependencies"
+fi
 log "Installing Toil requirements..."
 python -m pip install -U -r ./toil-requirement.txt
 

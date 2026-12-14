@@ -21,12 +21,13 @@ from rich.text import Text
 from . import planner
 from .models import Plan, RunSettings
 from .resume import (
+    cactus_commit_warning,
     command_canonical_preview,
     command_stable_key,
     index_state_commands,
     load_run_state_file,
-    outputs_exist,
     plan_signature,
+    prefix_skipped_indices,
 )
 
 
@@ -96,6 +97,8 @@ class PlanRunner:
             self.base_dir,
             self.thread_count,
             self.memory_limit_bytes,
+            cactus_commit=self.plan.header.cactus_commit,
+            dry_run=effective_dry,
         )
         total_commands = len(planned_commands)
         completed_commands = 0
@@ -113,6 +116,12 @@ class PlanRunner:
         skipped_indices: set[int] = set()
         resume_start_index: int | None = None
         if skip_enabled:
+            if state.commit_warning:
+                self._emit_event(
+                    RunnerEvent(kind="resume_notice", total=total_commands, message=state.commit_warning)
+                )
+                if self.mirror_stdout:
+                    self.console.print(f"[yellow][resume][/yellow] {state.commit_warning}")
             if state.mismatched:
                 message = "Found run_state.json, but the plan signature differs; will attempt command-matching resume."
                 self._emit_event(
@@ -152,6 +161,9 @@ class PlanRunner:
         )
 
         with self.master_log_path.open("a", encoding="utf-8") as master_log:
+            if skip_enabled and state.commit_warning:
+                master_log.write(f"[resume] {state.commit_warning}\n")
+                master_log.flush()
             with progress_cm as progress:
                 overall_task: TaskID | None = None
                 remaining = len(planned_commands)
@@ -194,7 +206,7 @@ class PlanRunner:
                         completed_commands += 1
                         continue
                     entry = state.state["commands"].get(cmd_id)
-                    if skip_enabled:
+                    if skip_enabled and not effective_dry:
                         allow_restart = resume_start_index is not None and command_index == resume_start_index
                         self._prepare_toil_jobstore(command, entry, allow_restart=allow_restart)
                     preview = command.shell_preview()
@@ -284,6 +296,7 @@ class PlanRunner:
                 self.console.print(f"  • Master log: {self.master_log_path}")
             raise RuntimeError(f"Command failed: {failure_command.display_name}")
 
+        state.mark_plan_completed()
         self._emit_event(
             RunnerEvent(
                 kind="plan_completed",
@@ -346,6 +359,8 @@ class PlanRunner:
 
         if command.workdir:
             command.workdir.mkdir(parents=True, exist_ok=True)
+        if command.is_ramax and planner.ramax_seqfile_path(self.plan) in command.command:
+            planner.ensure_ramax_seqfile(self.plan, base_dir=self.base_dir)
 
         step_log_path = command.log_path or (self.log_root / f"{command.display_name}.log")
         step_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +585,12 @@ class PlanRunner:
             return
 
         jobstore_path = _resolve_jobstore_path(step.jobstore, self.base_dir)
-        if not jobstore_path.exists():
+        if (
+            not jobstore_path.exists()
+            or jobstore_path.is_symlink()
+            or self.base_dir.resolve().is_relative_to(jobstore_path.resolve())
+            or Path.home().resolve().is_relative_to(jobstore_path.resolve())
+        ):
             return
 
         status = entry.get("status") if entry else None
@@ -635,38 +655,52 @@ class _RunState:
         base_dir: Path,
         thread_count: Optional[int],
         memory_limit_bytes: Optional[int],
+        *,
+        cactus_commit: str | None = None,
+        dry_run: bool = False,
     ) -> None:
         self.path = path
+        self.dry_run = dry_run
         self.plan_signature = plan_signature(
             commands,
             base_dir,
             thread_count,
             memory_limit_bytes,
         )
-        self.state: dict[str, Any] = {"plan_signature": self.plan_signature, "commands": {}}
+        self.target_cactus_commit = cactus_commit
+        self.state: dict[str, Any] = {
+            "plan_signature": self.plan_signature,
+            "cactus_commit": cactus_commit,
+            "commands": {},
+        }
         self.mismatched = False
         loaded = self._load()
+        loaded_commands = index_state_commands(loaded.get("commands", {})) if loaded else {}
+        has_completed = any(entry.get("status") == "success" for entry in loaded_commands.values())
+        loaded_commit = loaded.get("cactus_commit") if loaded else None
+        self.commit_warning = cactus_commit_warning(
+            loaded_commit,
+            cactus_commit,
+            has_completed=has_completed,
+        )
         loaded_sig = loaded.get("plan_signature") if loaded else None
         if loaded and loaded_sig and loaded_sig != self.plan_signature:
             self.mismatched = True
         if loaded:
-            self.state["commands"] = index_state_commands(loaded.get("commands", {}))
+            self.state["commands"] = loaded_commands
+            if self.commit_warning:
+                # Preserve the previous commit until the resumed run completes cleanly so
+                # aborted/failed retries continue warning about the version mismatch.
+                self.state["cactus_commit"] = loaded_commit
         self._write()
 
+    def mark_plan_completed(self) -> None:
+        if self.state.get("cactus_commit") != self.target_cactus_commit:
+            self.state["cactus_commit"] = self.target_cactus_commit
+            self._write()
+
     def compute_skips(self, commands: list[planner.PlannedCommand], base_dir: Path) -> set[int]:
-        # 续跑策略：只跳过“前缀连续已完成步骤”，一旦某一步需要重跑，则其后的步骤都视为待执行。
-        #
-        # 原因：计划是顺序执行的，后续步骤通常依赖前面步骤产物；若从中间重跑但仍跳过后续，
-        # 会导致产物与依赖不一致（例如上游 HAL 改变但下游 hal2fasta 仍被跳过）。
-        skips: set[int] = set()
-        for idx, command in enumerate(commands):
-            cmd_id = self.command_key(command, idx)
-            entry = self.state["commands"].get(cmd_id)
-            if entry and entry.get("status") == "success" and outputs_exist(command, base_dir):
-                skips.add(idx)
-                continue
-            break
-        return skips
+        return prefix_skipped_indices(commands, self.state["commands"], base_dir)
 
     def command_key(self, command: planner.PlannedCommand, index: int) -> str:
         _ = index
@@ -727,6 +761,8 @@ class _RunState:
         return load_run_state_file(self.path)
 
     def _write(self) -> None:
+        if self.dry_run:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(self.state, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -897,7 +933,5 @@ def _to_path(path_like: str, base_dir: Path) -> Path:
 def _resolve_jobstore_path(jobstore: str, base_dir: Path) -> Path:
     """解析 Toil jobStore 路径（兼容 `file:` 前缀）。"""
 
-    value = jobstore
-    if value.startswith("file:"):
-        value = value.split(":", 1)[1]
-    return _to_path(value, base_dir)
+    path = Path(jobstore.removeprefix("file:")).expanduser()
+    return path if path.is_absolute() else base_dir / path
